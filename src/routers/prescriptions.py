@@ -11,6 +11,8 @@ from src.schemas.prescription import (
     PrescriptionUpdate,
 )
 from src.services.notifications_service import NotificationsService
+from src.services.prescription_hash import compute_prescription_hash
+from src.services.solana_service import SolanaService
 from src.utils.ids import new_id
 
 router = APIRouter()
@@ -203,17 +205,65 @@ async def delete_prescription(
 @router.post(
     "/{prescription_id}/sign",
     response_model=PrescriptionPublic,
-    summary="Attach blockchain signature to prescription (doctor only)",
+    summary="Sign and anchor prescription hash to Solana (doctor only)",
     operation_id="sign_prescription",
+    responses={400: {"description": "Legacy parameter error or Solana submission failure"}},
 )
 async def sign_prescription(
     prescription_id: str = Path(..., description="Prescription ID"),
-    signature: str = Query(..., description="Blockchain transaction signature (base58/hex)"),
+    signature: Optional[str] = Query(
+        default=None,
+        description="Deprecated: legacy client-provided blockchain signature. Do NOT use. The server now anchors on-chain.",
+        deprecated=True,
+    ),
     user=Depends(role_required(ROLE_DOCTOR)),
 ):
     """
-    Attach blockchain signature to the prescription and mark it as 'signed'.
+    Compute a deterministic hash of the prescription data, construct a Solana transaction with a Memo
+    instruction containing the hash, submit it to the network, and persist the returned transaction
+    signature on the prescription. Marks prescription as 'signed'.
+
+    Notes:
+        - Requires the backend environment variable SOLANA_PAYER_PRIVATE_KEY to be configured.
+        - The Memo instruction stores the SHA-256 hex digest of the prescription contents.
+        - The previous API variant that accepted a client-provided `signature` query parameter is deprecated
+          and no longer supported. If provided, the request will be rejected with migration guidance.
     """
+    # Backward-compatibility behavior: explicitly reject legacy `signature` param with detailed guidance
+    if signature is not None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "Deprecated parameter 'signature' detected",
+                "code": "DEPRECATED_SIGNATURE_PARAM",
+                "message": (
+                    "The backend no longer accepts a client-provided `signature` on this endpoint. "
+                    "The server now builds and submits the Solana Memo transaction itself and stores the returned signature."
+                ),
+                "how_to_use_now": {
+                    "method": "POST",
+                    "path": "/prescriptions/{prescription_id}/sign",
+                    "query_params": [],
+                    "body": None,
+                    "auth": "Bearer JWT (doctor role)",
+                },
+                "required_environment": [
+                    "SOLANA_PAYER_PRIVATE_KEY (base58 or JSON int array for ed25519 secret key)",
+                    "SOLANA_RPC_URL (optional, defaults to https://api.devnet.solana.com)",
+                ],
+                "migration_notes": [
+                    "Remove the `?signature=...` query parameter.",
+                    "Do not sign a transaction in the browser for this step; the backend now anchors the memo on-chain.",
+                    "If you must submit your own signed transaction, use POST /solana/send-transaction?signed_tx_base64=... "
+                    "and manage prescription linkage separately (not recommended in v0.1).",
+                ],
+                "docs": {"openapi": "/docs", "websocket": "/docs/websocket"},
+                "examples": {
+                    "curl": "curl -X POST -H 'Authorization: Bearer <JWT>' https://<host>/prescriptions/<id>/sign"
+                },
+            },
+        )
+
     db = get_db()
     doc = await db["prescriptions"].find_one({"_id": prescription_id})
     if not doc:
@@ -222,17 +272,45 @@ async def sign_prescription(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
     if doc["status"] in ("verified", "cancelled"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot sign")
+    if doc.get("status") == "signed" and doc.get("signature"):
+        # Already anchored
+        return _prescription_to_public(doc)
+
+    # Compute hash of the prescription contents
+    p_hash = compute_prescription_hash(doc)
+    memo_text = f"rx:{prescription_id}:{p_hash}"
+    print(p_hash, memo_text)  # Debug output
+    # Build and send Solana transaction with Memo
+    solana = SolanaService()
+    try:
+        tx_sig = await solana.send_memo_transaction(memo_text)
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "Solana submission failed",
+                "code": "SOLANA_SEND_ERROR",
+                "message": f"{e}",
+                "hint": "Verify SOLANA_PAYER_PRIVATE_KEY is correctly set and points to a valid ed25519 keypair.",
+            },
+        ) from e
 
     now = datetime.now(timezone.utc)
     await db["prescriptions"].update_one(
         {"_id": prescription_id},
-        {"$set": {"signature": signature, "status": "signed", "updated_at": now}},
+        {
+            "$set": {
+                "signature": tx_sig,  # Solana transaction signature
+                "prescription_hash": p_hash,  # store for audit/verification
+                "status": "signed",
+                "updated_at": now,
+            }
+        },
     )
     doc = await db["prescriptions"].find_one({"_id": prescription_id})
-    # notify pharmacist pool (for demo we won't target specific pharmacists)
-    # In real scenario, map pharmacists to notifications; here we only notify the doctor
+    # Notify doctor (self) or downstream systems
     await NotificationsService().notify_user(
-        user_id=user["_id"], event="prescription_signed", payload={"id": prescription_id, "signature": signature}
+        user_id=user["_id"], event="prescription_signed", payload={"id": prescription_id, "signature": tx_sig}
     )
     return _prescription_to_public(doc)
 
